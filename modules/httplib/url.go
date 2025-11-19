@@ -53,6 +53,24 @@ func getRequestScheme(req *http.Request) string {
 	return ""
 }
 
+// getRequestHostWithPort returns the host with port, considering X-Forwarded-Port header
+func getRequestHostWithPort(req *http.Request) string {
+	host := req.Host
+
+	// If X-Forwarded-Port is set, we need to reconstruct host:port
+	if forwardedPort := req.Header.Get("X-Forwarded-Port"); forwardedPort != "" {
+		// Parse the current host to get hostname without port
+		hostname := host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			hostname = h
+		}
+		// Reconstruct with forwarded port
+		return net.JoinHostPort(hostname, forwardedPort)
+	}
+
+	return host
+}
+
 // GuessCurrentAppURL tries to guess the current full public URL (with sub-path) by http headers. It always has a '/' suffix, exactly the same as setting.AppURL
 // TODO: should rename it to GuessCurrentPublicURL in the future
 func GuessCurrentAppURL(ctx context.Context) string {
@@ -75,17 +93,18 @@ func GuessCurrentHostURL(ctx context.Context) string {
 		return strings.TrimSuffix(setting.AppURL, setting.AppSubURL+"/")
 	}
 	reqScheme := getRequestScheme(req)
+	hostWithPort := getRequestHostWithPort(req)
 	if reqScheme == "" {
 		// if no reverse proxy header, try to use "Host" header for absolute URL
-		if setting.PublicURLDetection == setting.PublicURLAuto && req.Host != "" {
-			return util.Iif(req.TLS == nil, "http://", "https://") + req.Host
+		if setting.PublicURLDetection == setting.PublicURLAuto && hostWithPort != "" {
+			return util.Iif(req.TLS == nil, "http://", "https://") + hostWithPort
 		}
 		// fall back to default AppURL
 		return strings.TrimSuffix(setting.AppURL, setting.AppSubURL+"/")
 	}
 	// X-Forwarded-Host has many problems: non-standard, not well-defined (X-Forwarded-Port or not), conflicts with Host header.
-	// So do not use X-Forwarded-Host, just use Host header directly.
-	return reqScheme + "://" + req.Host
+	// So do not use X-Forwarded-Host, just use Host header directly, but consider X-Forwarded-Port.
+	return reqScheme + "://" + hostWithPort
 }
 
 func GuessCurrentHostDomain(ctx context.Context) string {

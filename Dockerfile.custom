@@ -1,0 +1,110 @@
+# syntax=docker/dockerfile:1
+# Custom Gitea build with LFS dynamic URL support
+# Build stage
+FROM docker.io/library/golang:1.25-alpine3.22 AS build-env
+
+# 使用国内镜像加速
+ARG GOPROXY=https://goproxy.cn,https://mirrors.aliyun.com/goproxy/,direct
+ENV GOPROXY=${GOPROXY}
+ENV GO111MODULE=on
+ENV GOSUMDB=sum.golang.google.cn
+# 禁用直接 git 拉取，强制使用代理
+ENV GOPRIVATE=""
+ENV GONOPROXY=""
+ENV GONOSUMDB=""
+
+ARG GITEA_VERSION
+ARG TAGS="sqlite sqlite_unlock_notify"
+ENV TAGS="bindata timetzdata $TAGS"
+ARG CGO_EXTRA_CFLAGS
+
+# 配置 Alpine 国内镜像源
+RUN sed -i 's/dl-cdn.alpinelinux.org/mirrors.ustc.edu.cn/g' /etc/apk/repositories
+# Build deps
+RUN apk --no-cache add \
+    build-base \
+    git \
+    nodejs \
+    pnpm
+
+# 配置 git 使用 GitHub 镜像加速
+RUN git config --global url."https://ghproxy.com/https://github.com/".insteadOf "https://github.com/" && \
+    git config --global url."https://ghproxy.com/https://github.com/".insteadOf "git@github.com:"
+
+# 配置 pnpm 国内镜像
+ENV npm_config_registry=https://registry.npmmirror.com
+
+WORKDIR ${GOPATH}/src/code.gitea.io/gitea
+
+# 先复制 go.mod 和 go.sum，利用 Docker 层缓存
+COPY go.mod go.sum ./
+
+# 预下载 Go 依赖（使用国内镜像，增加并发数）
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go env -w GOPROXY=${GOPROXY} && \
+    go mod download -x
+
+# Use COPY but not "mount" because some directories like "node_modules" contain platform-depended contents and these directories need to be ignored.
+# ".git" directory will be mounted later separately for getting version data.
+# TODO: in the future, maybe we can pre-build the frontend assets on one platform and share them for different platforms, the benefit is that it won't be affected by webpack plugin compatibility problems, then the working directory can be fully mounted and the COPY is not needed.
+COPY --exclude=.git/ . .
+
+# Build gitea, .git mount is required for version data
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target="/root/.cache/go-build" \
+    --mount=type=cache,target=/root/.local/share/pnpm/store \
+    --mount=type=bind,source=".git/",target=".git/" \
+    make
+
+COPY docker/root /tmp/local
+
+# Set permissions for builds that made under windows which strips the executable bit from file
+RUN chmod 755 /tmp/local/usr/bin/entrypoint \
+              /tmp/local/usr/local/bin/* \
+              /tmp/local/etc/s6/gitea/* \
+              /tmp/local/etc/s6/openssh/* \
+              /tmp/local/etc/s6/.s6-svscan/* \
+              /go/src/code.gitea.io/gitea/gitea
+
+FROM docker.io/library/alpine:3.22 AS gitea
+
+LABEL maintainer="custom-gitea" \
+      description="Gitea with LFS dynamic URL support using GuessCurrentAppURL"
+
+EXPOSE 22 3000
+
+RUN apk --no-cache add \
+    bash \
+    ca-certificates \
+    curl \
+    gettext \
+    git \
+    linux-pam \
+    openssh \
+    s6 \
+    sqlite \
+    su-exec \
+    gnupg
+
+RUN addgroup \
+    -S -g 1000 \
+    git && \
+  adduser \
+    -S -H -D \
+    -h /data/git \
+    -s /bin/bash \
+    -u 1000 \
+    -G git \
+    git && \
+  echo "git:*" | chpasswd -e
+
+COPY --from=build-env /tmp/local /
+COPY --from=build-env /go/src/code.gitea.io/gitea/gitea /app/gitea/gitea
+
+ENV USER=git
+ENV GITEA_CUSTOM=/data/gitea
+
+VOLUME ["/data"]
+
+ENTRYPOINT ["/usr/bin/entrypoint"]
+CMD ["/usr/bin/s6-svscan", "/etc/s6"]

@@ -1,0 +1,161 @@
+diff --git a/modules/httplib/url.go b/modules/httplib/url.go
+index 2a1376b8d4..bc2e0cfcb0 100644
+--- a/modules/httplib/url.go
++++ b/modules/httplib/url.go
+@@ -53,6 +53,24 @@ func getRequestScheme(req *http.Request) string {
+ 	return ""
+ }
+ 
++// getRequestHostWithPort returns the host with port, considering X-Forwarded-Port header
++func getRequestHostWithPort(req *http.Request) string {
++	host := req.Host
++
++	// If X-Forwarded-Port is set, we need to reconstruct host:port
++	if forwardedPort := req.Header.Get("X-Forwarded-Port"); forwardedPort != "" {
++		// Parse the current host to get hostname without port
++		hostname := host
++		if h, _, err := net.SplitHostPort(host); err == nil {
++			hostname = h
++		}
++		// Reconstruct with forwarded port
++		return net.JoinHostPort(hostname, forwardedPort)
++	}
++
++	return host
++}
++
+ // GuessCurrentAppURL tries to guess the current full public URL (with sub-path) by http headers. It always has a '/' suffix, exactly the same as setting.AppURL
+ // TODO: should rename it to GuessCurrentPublicURL in the future
+ func GuessCurrentAppURL(ctx context.Context) string {
+@@ -75,17 +93,18 @@ func GuessCurrentHostURL(ctx context.Context) string {
+ 		return strings.TrimSuffix(setting.AppURL, setting.AppSubURL+"/")
+ 	}
+ 	reqScheme := getRequestScheme(req)
++	hostWithPort := getRequestHostWithPort(req)
+ 	if reqScheme == "" {
+ 		// if no reverse proxy header, try to use "Host" header for absolute URL
+-		if setting.PublicURLDetection == setting.PublicURLAuto && req.Host != "" {
+-			return util.Iif(req.TLS == nil, "http://", "https://") + req.Host
++		if setting.PublicURLDetection == setting.PublicURLAuto && hostWithPort != "" {
++			return util.Iif(req.TLS == nil, "http://", "https://") + hostWithPort
+ 		}
+ 		// fall back to default AppURL
+ 		return strings.TrimSuffix(setting.AppURL, setting.AppSubURL+"/")
+ 	}
+ 	// X-Forwarded-Host has many problems: non-standard, not well-defined (X-Forwarded-Port or not), conflicts with Host header.
+-	// So do not use X-Forwarded-Host, just use Host header directly.
+-	return reqScheme + "://" + req.Host
++	// So do not use X-Forwarded-Host, just use Host header directly, but consider X-Forwarded-Port.
++	return reqScheme + "://" + hostWithPort
+ }
+ 
+ func GuessCurrentHostDomain(ctx context.Context) string {
+diff --git a/services/lfs/server.go b/services/lfs/server.go
+index 81991de434..11db1f1f72 100644
+--- a/services/lfs/server.go
++++ b/services/lfs/server.go
+@@ -29,6 +29,7 @@ import (
+ 	user_model "code.gitea.io/gitea/models/user"
+ 	"code.gitea.io/gitea/modules/auth/httpauth"
+ 	"code.gitea.io/gitea/modules/json"
++	"code.gitea.io/gitea/modules/httplib"
+ 	lfs_module "code.gitea.io/gitea/modules/lfs"
+ 	"code.gitea.io/gitea/modules/log"
+ 	"code.gitea.io/gitea/modules/setting"
+@@ -82,18 +83,21 @@ func GetLFSAuthTokenWithBearer(opts AuthTokenOptions) (string, error) {
+ }
+ 
+ // DownloadLink builds a URL to download the object.
+-func (rc *requestContext) DownloadLink(p lfs_module.Pointer) string {
+-	return setting.AppURL + path.Join(url.PathEscape(rc.User), url.PathEscape(rc.Repo+".git"), "info/lfs/objects", url.PathEscape(p.Oid))
++func (rc *requestContext) DownloadLink(ctx *context.Context, p lfs_module.Pointer) string {
++	baseURL := httplib.GuessCurrentAppURL(ctx.Req.Context())
++	return baseURL + path.Join(url.PathEscape(rc.User), url.PathEscape(rc.Repo+".git"), "info/lfs/objects", url.PathEscape(p.Oid))
+ }
+ 
+ // UploadLink builds a URL to upload the object.
+-func (rc *requestContext) UploadLink(p lfs_module.Pointer) string {
+-	return setting.AppURL + path.Join(url.PathEscape(rc.User), url.PathEscape(rc.Repo+".git"), "info/lfs/objects", url.PathEscape(p.Oid), strconv.FormatInt(p.Size, 10))
++func (rc *requestContext) UploadLink(ctx *context.Context, p lfs_module.Pointer) string {
++	baseURL := httplib.GuessCurrentAppURL(ctx.Req.Context())
++	return baseURL + path.Join(url.PathEscape(rc.User), url.PathEscape(rc.Repo+".git"), "info/lfs/objects", url.PathEscape(p.Oid), strconv.FormatInt(p.Size, 10))
+ }
+ 
+ // VerifyLink builds a URL for verifying the object.
+-func (rc *requestContext) VerifyLink(p lfs_module.Pointer) string {
+-	return setting.AppURL + path.Join(url.PathEscape(rc.User), url.PathEscape(rc.Repo+".git"), "info/lfs/verify")
++func (rc *requestContext) VerifyLink(ctx *context.Context, p lfs_module.Pointer) string {
++	baseURL := httplib.GuessCurrentAppURL(ctx.Req.Context())
++	return baseURL + path.Join(url.PathEscape(rc.User), url.PathEscape(rc.Repo+".git"), "info/lfs/verify")
+ }
+ 
+ // CheckAcceptMediaType checks if the client accepts the LFS media type.
+@@ -223,7 +227,7 @@ func BatchHandler(ctx *context.Context) {
+ 
+ 	for _, p := range br.Objects {
+ 		if !p.IsValid() {
+-			responseObjects = append(responseObjects, buildObjectResponse(rc, p, false, false, &lfs_module.ObjectError{
++			responseObjects = append(responseObjects, buildObjectResponse(ctx, rc, p, false, false, &lfs_module.ObjectError{
+ 				Code:    http.StatusUnprocessableEntity,
+ 				Message: "Oid or size are invalid",
+ 			}))
+@@ -245,7 +249,7 @@ func BatchHandler(ctx *context.Context) {
+ 		}
+ 
+ 		if meta != nil && p.Size != meta.Size {
+-			responseObjects = append(responseObjects, buildObjectResponse(rc, p, false, false, &lfs_module.ObjectError{
++			responseObjects = append(responseObjects, buildObjectResponse(ctx, rc, p, false, false, &lfs_module.ObjectError{
+ 				Code:    http.StatusUnprocessableEntity,
+ 				Message: fmt.Sprintf("Object %s is not %d bytes", p.Oid, p.Size),
+ 			}))
+@@ -281,7 +285,7 @@ func BatchHandler(ctx *context.Context) {
+ 				}
+ 			}
+ 
+-			responseObject = buildObjectResponse(rc, p, false, !exists, err)
++			responseObject = buildObjectResponse(ctx, rc, p, false, !exists, err)
+ 		} else {
+ 			var err *lfs_module.ObjectError
+ 			if !exists || meta == nil {
+@@ -291,7 +295,7 @@ func BatchHandler(ctx *context.Context) {
+ 				}
+ 			}
+ 
+-			responseObject = buildObjectResponse(rc, p, true, false, err)
++			responseObject = buildObjectResponse(ctx, rc, p, true, false, err)
+ 		}
+ 		responseObjects = append(responseObjects, responseObject)
+ 	}
+@@ -477,7 +481,7 @@ func getAuthenticatedRepository(ctx *context.Context, rc *requestContext, requir
+ 	return repository
+ }
+ 
+-func buildObjectResponse(rc *requestContext, pointer lfs_module.Pointer, download, upload bool, err *lfs_module.ObjectError) *lfs_module.ObjectResponse {
++func buildObjectResponse(ctx *context.Context, rc *requestContext, pointer lfs_module.Pointer, download, upload bool, err *lfs_module.ObjectError) *lfs_module.ObjectResponse {
+ 	rep := &lfs_module.ObjectResponse{Pointer: pointer}
+ 	if err != nil {
+ 		rep.Error = err
+@@ -503,12 +507,12 @@ func buildObjectResponse(rc *requestContext, pointer lfs_module.Pointer, downloa
+ 				}
+ 			}
+ 			if link == nil {
+-				link = &lfs_module.Link{Href: rc.DownloadLink(pointer), Header: header}
++				link = &lfs_module.Link{Href: rc.DownloadLink(ctx, pointer), Header: header}
+ 			}
+ 			rep.Actions["download"] = link
+ 		}
+ 		if upload {
+-			rep.Actions["upload"] = &lfs_module.Link{Href: rc.UploadLink(pointer), Header: header}
++			rep.Actions["upload"] = &lfs_module.Link{Href: rc.UploadLink(ctx, pointer), Header: header}
+ 
+ 			verifyHeader := make(map[string]string)
+ 			maps.Copy(verifyHeader, header)
+@@ -516,7 +520,7 @@ func buildObjectResponse(rc *requestContext, pointer lfs_module.Pointer, downloa
+ 			// This is only needed to workaround https://github.com/git-lfs/git-lfs/issues/3662
+ 			verifyHeader["Accept"] = lfs_module.AcceptHeader
+ 
+-			rep.Actions["verify"] = &lfs_module.Link{Href: rc.VerifyLink(pointer), Header: verifyHeader}
++			rep.Actions["verify"] = &lfs_module.Link{Href: rc.VerifyLink(ctx, pointer), Header: verifyHeader}
+ 		}
+ 	}
+ 	return rep

@@ -1,0 +1,46 @@
+version: "3"
+
+networks:
+  gitea:
+    external: false
+
+services:
+  server:
+    # 使用本地构建的 LFS 定制版镜像
+    image: gitea-custom-lfs:latest
+    container_name: gitea-lfs
+    environment:
+      - USER_UID=1000
+      - USER_GID=1000
+      # 可选: 设置时区
+      - TZ=Asia/Shanghai
+    restart: always
+    networks:
+      - gitea
+    volumes:
+      # 数据目录 - 包含仓库、LFS 文件、数据库等
+      - ./gitea-lfs:/data
+      # 时区配置
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    ports:
+      # HTTP 端口
+      - "3000:3000"
+      # SSH 端口
+      - "222:22"
+    # 健康检查
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    # 资源限制 (可选)
+    # deploy:
+    #   resources:
+    #     limits:
+    #       cpus: '2'
+    #       memory: 2G
+    #     reservations:
+    #       cpus: '0.5'
+    #       memory: 512M

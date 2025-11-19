@@ -29,6 +29,7 @@ import (
 	user_model "code.gitea.io/gitea/models/user"
 	"code.gitea.io/gitea/modules/auth/httpauth"
 	"code.gitea.io/gitea/modules/json"
+	"code.gitea.io/gitea/modules/httplib"
 	lfs_module "code.gitea.io/gitea/modules/lfs"
 	"code.gitea.io/gitea/modules/log"
 	"code.gitea.io/gitea/modules/setting"
@@ -82,18 +83,21 @@ func GetLFSAuthTokenWithBearer(opts AuthTokenOptions) (string, error) {
 }
 
 // DownloadLink builds a URL to download the object.
-func (rc *requestContext) DownloadLink(p lfs_module.Pointer) string {
-	return setting.AppURL + path.Join(url.PathEscape(rc.User), url.PathEscape(rc.Repo+".git"), "info/lfs/objects", url.PathEscape(p.Oid))
+func (rc *requestContext) DownloadLink(ctx *context.Context, p lfs_module.Pointer) string {
+	baseURL := httplib.GuessCurrentAppURL(ctx.Req.Context())
+	return baseURL + path.Join(url.PathEscape(rc.User), url.PathEscape(rc.Repo+".git"), "info/lfs/objects", url.PathEscape(p.Oid))
 }
 
 // UploadLink builds a URL to upload the object.
-func (rc *requestContext) UploadLink(p lfs_module.Pointer) string {
-	return setting.AppURL + path.Join(url.PathEscape(rc.User), url.PathEscape(rc.Repo+".git"), "info/lfs/objects", url.PathEscape(p.Oid), strconv.FormatInt(p.Size, 10))
+func (rc *requestContext) UploadLink(ctx *context.Context, p lfs_module.Pointer) string {
+	baseURL := httplib.GuessCurrentAppURL(ctx.Req.Context())
+	return baseURL + path.Join(url.PathEscape(rc.User), url.PathEscape(rc.Repo+".git"), "info/lfs/objects", url.PathEscape(p.Oid), strconv.FormatInt(p.Size, 10))
 }
 
 // VerifyLink builds a URL for verifying the object.
-func (rc *requestContext) VerifyLink(p lfs_module.Pointer) string {
-	return setting.AppURL + path.Join(url.PathEscape(rc.User), url.PathEscape(rc.Repo+".git"), "info/lfs/verify")
+func (rc *requestContext) VerifyLink(ctx *context.Context, p lfs_module.Pointer) string {
+	baseURL := httplib.GuessCurrentAppURL(ctx.Req.Context())
+	return baseURL + path.Join(url.PathEscape(rc.User), url.PathEscape(rc.Repo+".git"), "info/lfs/verify")
 }
 
 // CheckAcceptMediaType checks if the client accepts the LFS media type.
@@ -223,7 +227,7 @@ func BatchHandler(ctx *context.Context) {
 
 	for _, p := range br.Objects {
 		if !p.IsValid() {
-			responseObjects = append(responseObjects, buildObjectResponse(rc, p, false, false, &lfs_module.ObjectError{
+			responseObjects = append(responseObjects, buildObjectResponse(ctx, rc, p, false, false, &lfs_module.ObjectError{
 				Code:    http.StatusUnprocessableEntity,
 				Message: "Oid or size are invalid",
 			}))
@@ -245,7 +249,7 @@ func BatchHandler(ctx *context.Context) {
 		}
 
 		if meta != nil && p.Size != meta.Size {
-			responseObjects = append(responseObjects, buildObjectResponse(rc, p, false, false, &lfs_module.ObjectError{
+			responseObjects = append(responseObjects, buildObjectResponse(ctx, rc, p, false, false, &lfs_module.ObjectError{
 				Code:    http.StatusUnprocessableEntity,
 				Message: fmt.Sprintf("Object %s is not %d bytes", p.Oid, p.Size),
 			}))
@@ -281,7 +285,7 @@ func BatchHandler(ctx *context.Context) {
 				}
 			}
 
-			responseObject = buildObjectResponse(rc, p, false, !exists, err)
+			responseObject = buildObjectResponse(ctx, rc, p, false, !exists, err)
 		} else {
 			var err *lfs_module.ObjectError
 			if !exists || meta == nil {
@@ -291,7 +295,7 @@ func BatchHandler(ctx *context.Context) {
 				}
 			}
 
-			responseObject = buildObjectResponse(rc, p, true, false, err)
+			responseObject = buildObjectResponse(ctx, rc, p, true, false, err)
 		}
 		responseObjects = append(responseObjects, responseObject)
 	}
@@ -477,7 +481,7 @@ func getAuthenticatedRepository(ctx *context.Context, rc *requestContext, requir
 	return repository
 }
 
-func buildObjectResponse(rc *requestContext, pointer lfs_module.Pointer, download, upload bool, err *lfs_module.ObjectError) *lfs_module.ObjectResponse {
+func buildObjectResponse(ctx *context.Context, rc *requestContext, pointer lfs_module.Pointer, download, upload bool, err *lfs_module.ObjectError) *lfs_module.ObjectResponse {
 	rep := &lfs_module.ObjectResponse{Pointer: pointer}
 	if err != nil {
 		rep.Error = err
@@ -503,12 +507,12 @@ func buildObjectResponse(rc *requestContext, pointer lfs_module.Pointer, downloa
 				}
 			}
 			if link == nil {
-				link = &lfs_module.Link{Href: rc.DownloadLink(pointer), Header: header}
+				link = &lfs_module.Link{Href: rc.DownloadLink(ctx, pointer), Header: header}
 			}
 			rep.Actions["download"] = link
 		}
 		if upload {
-			rep.Actions["upload"] = &lfs_module.Link{Href: rc.UploadLink(pointer), Header: header}
+			rep.Actions["upload"] = &lfs_module.Link{Href: rc.UploadLink(ctx, pointer), Header: header}
 
 			verifyHeader := make(map[string]string)
 			maps.Copy(verifyHeader, header)
@@ -516,7 +520,7 @@ func buildObjectResponse(rc *requestContext, pointer lfs_module.Pointer, downloa
 			// This is only needed to workaround https://github.com/git-lfs/git-lfs/issues/3662
 			verifyHeader["Accept"] = lfs_module.AcceptHeader
 
-			rep.Actions["verify"] = &lfs_module.Link{Href: rc.VerifyLink(pointer), Header: verifyHeader}
+			rep.Actions["verify"] = &lfs_module.Link{Href: rc.VerifyLink(ctx, pointer), Header: verifyHeader}
 		}
 	}
 	return rep
